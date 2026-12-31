@@ -207,11 +207,18 @@ impl RemoteEnvironment {
     }
 
     fn windows_script() -> String {
+        // Capture the full executable path, not just the process name: the
+        // shell may live outside PATH (e.g. PowerShell 7 or Git Bash), and
+        // spawning it by name on the remote fails with ERROR_FILE_NOT_FOUND.
         r#"
             $shell = "";
             try {
                 $process = Get-CimInstance Win32_Process -Filter "ProcessId=$PID" -ErrorAction Stop;
-                $shell = (Get-CimInstance Win32_Process -Filter "ProcessId=$($process.ParentProcessId)" -ErrorAction Stop).Name;
+                $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($process.ParentProcessId)" -ErrorAction Stop;
+                $shell = $parent.ExecutablePath;
+                if (-not $shell) {
+                    $shell = $parent.Name;
+                };
             } catch {
                 Write-Error -ErrorRecord $_ -ErrorAction Continue;
             };
@@ -2297,7 +2304,13 @@ fn build_command_windows(
         }
     } else {
         // Launch an interactive shell session
-        write!(exec, "{ssh_shell}")?;
+        write!(
+            exec,
+            "{}",
+            shell_kind
+                .try_quote_prefix_aware(&shell_kind.prepend_command_prefix(ssh_shell))
+                .context("shell quoting")?
+        )?;
     };
 
     let mut args = Vec::new();
@@ -2740,6 +2753,13 @@ mod tests {
                 RemoteArch::Aarch64,
                 "10.0.26100",
             ),
+            (
+                r"C:\Program Files\PowerShell\7\pwsh.exe",
+                "AMD64",
+                "\r\nMicrosoft Windows [Version 10.0.19045.5011]\r\n",
+                RemoteArch::X86_64,
+                "10.0.19045",
+            ),
         ] {
             let output = [
                 "Shell startup output\r\n",
@@ -3053,7 +3073,7 @@ mod tests {
 
         let expected_interactive_exec = format!(
             "\"powershell.exe -E {}\"",
-            encode_utf16_base64(r"Set-Location -Path D:\code\test_python ; nu.exe")
+            encode_utf16_base64(r"Set-Location -Path D:\code\test_python ; &nu.exe")
         );
         assert_eq!(command.program, "ssh");
         assert_eq!(
