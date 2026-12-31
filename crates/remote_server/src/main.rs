@@ -22,6 +22,14 @@ struct Cli {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Must happen before clap — Git invokes the remote server binary directly
+    // as GIT_ASKPASS/SSH_ASKPASS on Windows and passes the socket path via env
+    // var to avoid argument parsing.
+    if let Ok(socket) = std::env::var("ZED_ASKPASS_SOCKET") {
+        askpass::main_from_args(&socket, std::env::args().skip(1));
+        return Ok(());
+    }
+
     let cli = Cli::parse();
 
     if let Some(socket_path) = &cli.askpass {
