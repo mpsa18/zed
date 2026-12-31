@@ -497,6 +497,25 @@ pub enum Event {
 
 impl EventEmitter<Event> for Worktree {}
 
+/// Resolves the root name of a remote worktree, falling back to the basename
+/// of its absolute path when the reported name is empty or invalid. Remote
+/// worktrees can arrive with an empty root name, which would otherwise make
+/// relative path resolution treat every path as rooted at the worktree.
+fn remote_root_name(root_name: &str, abs_path: &Path) -> Arc<RelPath> {
+    RelPath::from_unix_str(root_name)
+        .log_err()
+        .filter(|name| !name.is_empty())
+        .map(Arc::from)
+        .or_else(|| {
+            abs_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| RelPath::from_unix_str(name).ok())
+                .map(Arc::from)
+        })
+        .unwrap_or_else(RelPath::empty_arc)
+}
+
 impl Worktree {
     pub async fn local(
         path: impl Into<Arc<Path>>,
@@ -639,11 +658,11 @@ impl Worktree {
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx: &mut Context<Self>| {
+            let abs_path = Path::new(&worktree.abs_path);
             let mut snapshot = Snapshot::new(
                 WorktreeId::from_proto(worktree.id),
-                RelPath::from_unix_str(&worktree.root_name)
-                    .map_or_else(|_| RelPath::empty_arc(), Into::into),
-                Path::new(&worktree.abs_path).into(),
+                remote_root_name(&worktree.root_name, abs_path),
+                abs_path.into(),
                 path_style,
             );
 
@@ -2747,11 +2766,24 @@ impl Snapshot {
             update.updated_entries.len(),
             update.removed_entries.len()
         );
-        if let Some(root_name) = RelPath::from_unix_str(&update.root_name).log_err() {
-            self.update_abs_path(
-                SanitizedPath::new_arc(&Path::new(&update.abs_path)),
-                root_name.into(),
-            );
+        let abs_path = Path::new(&update.abs_path);
+        let root_name = RelPath::from_unix_str(&update.root_name)
+            .log_err()
+            .filter(|name| !name.is_empty())
+            .map(Arc::from)
+            .or_else(|| {
+                if self.root_name.is_empty() {
+                    abs_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .and_then(|name| RelPath::from_unix_str(name).ok())
+                        .map(Arc::from)
+                } else {
+                    None
+                }
+            });
+        if let Some(root_name) = root_name {
+            self.update_abs_path(SanitizedPath::new_arc(abs_path), root_name);
         }
 
         let mut entries_by_path_edits = Vec::new();

@@ -1119,23 +1119,45 @@ fn resolve_cd_in_worktrees(
 
     worktree_roots.iter().find_map(|(root_name, abs_path)| {
         let abs_path = path_style.normalize_lexically(abs_path);
-        let prefix: &Path = if is_absolute {
-            &abs_path
-        } else {
-            Path::new(*root_name)
-        };
-        let subpath = path_style.strip_prefix(&cd_path, prefix).ok()?;
-        let resolved_path = if subpath.is_empty() {
-            abs_path.clone()
-        } else {
-            path_style.normalize_lexically(path_style.join(&abs_path, subpath))
-        };
 
-        if path_style.starts_with(&resolved_path, &abs_path) {
-            Some(resolved_path)
+        // A relative `cd` may name the worktree by its reported root name
+        // (e.g. `prism` or `prism/scripts`). Remote worktrees can arrive
+        // with an empty root name; treating "" as a prefix would match
+        // every relative path and re-anchor it inside the worktree
+        // (`prism` -> `<root>/prism`), producing a non-existent cwd and
+        // ERROR_DIRECTORY (267) on Windows. Fall back to the directory
+        // basename of the worktree path in that case.
+        let dir_name = path_style
+            .file_name(&abs_path)
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty());
+
+        let mut prefixes = Vec::new();
+        if is_absolute {
+            prefixes.push(abs_path.clone());
         } else {
-            None
+            if !root_name.is_empty() {
+                prefixes.push(PathBuf::from(*root_name));
+            }
+            if let Some(dir_name) = dir_name
+                && *root_name != dir_name
+            {
+                prefixes.push(PathBuf::from(dir_name));
+            }
         }
+
+        prefixes.into_iter().find_map(|prefix| {
+            let subpath = path_style.strip_prefix(&cd_path, &prefix).ok()?;
+            let resolved_path = if subpath.is_empty() {
+                abs_path.clone()
+            } else {
+                path_style.normalize_lexically(path_style.join(&abs_path, subpath))
+            };
+
+            path_style
+                .starts_with(&resolved_path, &abs_path)
+                .then_some(resolved_path)
+        })
     })
 }
 
@@ -1299,6 +1321,47 @@ mod tests {
             resolve_cd_in_worktrees("..\\escape", Windows, &windows_roots),
             None,
             "a relative `cd` that escapes the worktree is rejected"
+        );
+    }
+
+    #[test]
+    fn test_resolve_cd_falls_back_to_worktree_dir_name_for_empty_root_name() {
+        let roots = vec![("", PathBuf::from(r"C:\zed\projects\prism"))];
+
+        assert_eq!(
+            resolve_cd_in_worktrees("prism", Windows, &roots),
+            Some(PathBuf::from(r"C:\zed\projects\prism")),
+            "a bare root name must resolve to the worktree root, not <root>\\prism"
+        );
+        assert_eq!(
+            resolve_cd_in_worktrees("prism/scripts", Windows, &roots),
+            Some(PathBuf::from(r"C:\zed\projects\prism\scripts")),
+        );
+        assert_eq!(
+            resolve_cd_in_worktrees("prism\\scripts", Windows, &roots),
+            Some(PathBuf::from(r"C:\zed\projects\prism\scripts")),
+        );
+        assert_eq!(
+            resolve_cd_in_worktrees("scripts", Windows, &roots),
+            None,
+            "an unrelated relative path must not be anchored inside the worktree"
+        );
+        assert_eq!(
+            resolve_cd_in_worktrees(r"C:\zed\projects\prism\scripts", Windows, &roots),
+            Some(PathBuf::from(r"C:\zed\projects\prism\scripts")),
+        );
+    }
+
+    #[test]
+    fn test_resolve_cd_keeps_explicit_root_name() {
+        let roots = vec![("prism", PathBuf::from(r"C:\zed\projects\prism"))];
+        assert_eq!(
+            resolve_cd_in_worktrees("prism/scripts", Windows, &roots),
+            Some(PathBuf::from(r"C:\zed\projects\prism\scripts")),
+        );
+        assert_eq!(
+            resolve_cd_in_worktrees("prism/../escape", Windows, &roots),
+            None,
         );
     }
 
